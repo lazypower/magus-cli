@@ -263,6 +263,84 @@ func TestSaveStatusObservationRecordsPrincipalConflict(t *testing.T) {
 // a same-named GROUP conflict — the manifest namespaces user:argus and
 // group:argus separately (Codex round-3). A group DEPENDENCY refusal is turned
 // into a user conflict upstream in principal.Diff, so it arrives here as KindUser.
+func TestAppliedAndRefusedPaths(t *testing.T) {
+	result := &apply.Result{Outcomes: []apply.Outcome{
+		{Path: "/a", Status: apply.StatusApplied},
+		{Path: "/b", Status: apply.StatusSkipped},
+		{Path: "/c", Status: apply.StatusErrored},
+		{Path: "/d", Status: apply.StatusUnchanged},
+	}}
+	applied := appliedPaths(result)
+	if !applied["/a"] || applied["/b"] || applied["/c"] || applied["/d"] {
+		t.Errorf("appliedPaths = %v, want only /a", applied)
+	}
+	refused := refusedPaths(result)
+	if !refused["/b"] || !refused["/c"] || refused["/a"] || refused["/d"] {
+		t.Errorf("refusedPaths = %v, want /b and /c", refused)
+	}
+}
+
+func TestWorstExit(t *testing.T) {
+	cases := []struct{ a, b, want int }{
+		{0, 0, 0}, {0, 2, 2}, {2, 0, 2}, {0, 1, 1}, {1, 0, 1}, {2, 1, 1}, {2, 2, 2},
+	}
+	for _, c := range cases {
+		if got := worstExit(c.a, c.b); got != c.want {
+			t.Errorf("worstExit(%d,%d) = %d, want %d", c.a, c.b, got, c.want)
+		}
+	}
+}
+
+// blockedOwners also blocks from apply-time principal outcomes (a failed
+// provision), keyed by owner name, never a group.
+func TestBlockedOwnersFromResult(t *testing.T) {
+	presult := &principal.Result{Outcomes: []principal.Outcome{
+		{Kind: principal.KindLinger, Name: "argus", Status: principal.StatusErrored, Err: errors.New("loginctl: exit 1")},
+		{Kind: principal.KindUser, Name: "ok", Status: principal.StatusApplied},
+		{Kind: principal.KindGroup, Name: "grp", Status: principal.StatusErrored, Err: errors.New("boom")},
+	}}
+	got := blockedOwners(&principal.Plan{}, presult)
+	if _, ok := got["argus"]; !ok {
+		t.Errorf("a failed linger provision must block its owner; got %v", got)
+	}
+	if _, ok := got["ok"]; ok {
+		t.Errorf("an applied owner must not be blocked; got %v", got)
+	}
+	if _, ok := got["grp"]; ok {
+		t.Errorf("a group outcome must not block; got %v", got)
+	}
+}
+
+func TestPrincipalPlanCountsAndOutcome(t *testing.T) {
+	pplan := &principal.Plan{Actions: []principal.PrincipalAction{
+		{Kind: principal.KindUser, Name: "argus", Action: principal.ActionCreate},
+		{Kind: principal.KindSubid, Name: "argus", Action: principal.ActionConverge},
+		{Kind: principal.KindLinger, Name: "argus", Action: principal.ActionAdopt},
+		{Kind: principal.KindUser, Name: "bad", Action: principal.ActionConflict},
+	}}
+	changes, conflicts := principalPlanCounts(pplan)
+	if changes != 2 || conflicts != 1 {
+		t.Errorf("principalPlanCounts = (%d,%d), want (2,1)", changes, conflicts)
+	}
+
+	var b bytes.Buffer
+	printPrincipalOutcome(&b, principal.Outcome{Kind: principal.KindUser, Name: "argus", Status: principal.StatusApplied, Reason: "created"})
+	printPrincipalOutcome(&b, principal.Outcome{Kind: principal.KindLinger, Name: "argus", Status: principal.StatusSkipped, Reason: "owner refused"})
+	printPrincipalOutcome(&b, principal.Outcome{Kind: principal.KindSubid, Name: "argus", Status: principal.StatusErrored, Err: errors.New("usermod boom")})
+	out := b.String()
+	for _, want := range []string{"✓", "✗", "created", "owner refused", "usermod boom"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("printPrincipalOutcome missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestPrincipalPlanCountsNil(t *testing.T) {
+	if c, cf := principalPlanCounts(nil); c != 0 || cf != 0 {
+		t.Errorf("nil plan counts = (%d,%d), want (0,0)", c, cf)
+	}
+}
+
 func TestBlockedOwnersKind(t *testing.T) {
 	pplan := &principal.Plan{Actions: []principal.PrincipalAction{
 		{Kind: principal.KindUser, Name: "argus", Action: principal.ActionConflict, Reason: "uid collision"},

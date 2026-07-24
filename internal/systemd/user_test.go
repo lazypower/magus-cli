@@ -110,6 +110,68 @@ func TestUserManagerWrapsError(t *testing.T) {
 	}
 }
 
+func TestFakeUser(t *testing.T) {
+	f := NewFakeUser()
+	// Ready by default.
+	if ok, _ := f.Ready(); !ok {
+		t.Error("NewFakeUser should be ready by default")
+	}
+	// Ops record in order.
+	_ = f.DaemonReload()
+	_ = f.Start("argusd.service")
+	_ = f.Restart("argusd.service")
+	calls := f.Calls()
+	want := []string{"Ready", "DaemonReload", "Start(argusd.service)", "Restart(argusd.service)"}
+	if !reflect.DeepEqual(calls, want) {
+		t.Errorf("calls = %v, want %v", calls, want)
+	}
+	// Restart flips state to active; SetActiveState overrides Show.
+	if st, _ := f.Show("argusd.service"); !st.IsActive() {
+		t.Errorf("Restart should have made argusd active, got %+v", st)
+	}
+	f.SetActiveState("other.service", "failed")
+	if st, _ := f.Show("other.service"); st.Active != "failed" {
+		t.Errorf("SetActiveState not honored: %+v", st)
+	}
+	// SetReady(false) reports the reason and never returns ready.
+	f.SetReady(false, "manager down")
+	if ok, reason := f.Ready(); ok || reason != "manager down" {
+		t.Errorf("SetReady(false) = %v,%q", ok, reason)
+	}
+	// FailNext injects an error on the next matching call.
+	f.FailNext("DaemonReload", errors.New("boom"))
+	if err := f.DaemonReload(); err == nil {
+		t.Error("FailNext(DaemonReload) should have errored")
+	}
+	if err := f.DaemonReload(); err != nil {
+		t.Error("the injected failure should fire only once")
+	}
+	// Show error path.
+	f.FailNext("Show(x.service)", errors.New("nope"))
+	if _, err := f.Show("x.service"); err == nil {
+		t.Error("FailNext on Show should error")
+	}
+}
+
+func TestUnavailableUser(t *testing.T) {
+	var u UserManager = unavailableUser{}
+	if err := u.DaemonReload(); err != ErrUnavailable {
+		t.Errorf("DaemonReload = %v, want ErrUnavailable", err)
+	}
+	if err := u.Start("x"); err != ErrUnavailable {
+		t.Errorf("Start = %v", err)
+	}
+	if err := u.Restart("x"); err != ErrUnavailable {
+		t.Errorf("Restart = %v", err)
+	}
+	if _, err := u.Show("x"); err != ErrUnavailable {
+		t.Errorf("Show = %v", err)
+	}
+	if ok, reason := u.Ready(); ok || reason == "" {
+		t.Errorf("Ready = %v,%q, want false + reason", ok, reason)
+	}
+}
+
 func TestUserManagerShowParses(t *testing.T) {
 	u := newTestUser(1000, func(args ...string) (string, error) {
 		return "LoadState=loaded\nUnitFileState=static\nActiveState=active", nil
