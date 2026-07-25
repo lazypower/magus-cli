@@ -27,9 +27,12 @@ provisions the prerequisites — you never declare them:
 
 | magus derives & provisions        | how                                             |
 |-----------------------------------|-------------------------------------------------|
+| **home owned by the principal**   | non-recursive `chown <name>:` on the home (rootless podman can't initialize its storage under a home the user doesn't own; a home magus *adopts* or one that pre-exists root-owned would otherwise block every workload) |
 | subuid / subgid range             | `usermod --add-subuids/--add-subgids` (detect-then-provision; preserves every other line in the shared `/etc/subuid`) |
 | lingering                         | `loginctl enable-linger <name>` (so `user@<uid>` runs at boot without a login session) |
 | the user-scope quadlet activation | reconciled through the principal's user manager |
+
+The spine order is `principal ⊳ own-home ⊳ subuid ⊳ linger ⊳ user@<uid> ⊳ activation` — the home is owned first because both the quadlet writes and podman's storage need it in place.
 
 There is **no new Butane vocabulary** for any of this. subuid and linger are
 provisioned, not declared.

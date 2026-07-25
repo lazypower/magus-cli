@@ -51,11 +51,28 @@ func RootlessOwners(desired *ir.IR, g Gate) []string {
 // appends these after the user actions so the owner exists first — the spine
 // principal ⊳ subuid ⊳ linger.
 func diffRootless(desired *ir.IR, r Reader, g Gate, conflicted map[string]bool) ([]PrincipalAction, error) {
+	userByName := make(map[string]ir.User, len(desired.Users))
+	for _, u := range desired.Users {
+		userByName[u.Name] = u
+	}
+
 	var acts []PrincipalAction
 	for _, name := range RootlessOwners(desired, g) {
 		if conflicted[name] {
-			continue // refused owner — no subuid/linger; its workload is staged, not run
+			continue // refused owner — no provisioning; its workload is staged, not run
 		}
+		u := userByName[name]
+
+		// Home ownership FIRST — podman needs an owned home to initialize storage,
+		// and the quadlet writes land under it. useradd -m owns a home it creates;
+		// an adopted or pre-existing (root-owned) home is not, so magus asserts it.
+		owned, err := homeOwned(r, u)
+		if err != nil {
+			return nil, fmt.Errorf("check home %s: %w", name, err)
+		}
+		acts = append(acts, provisionAction(KindHome, name, owned,
+			"own home dir "+u.HomeDir, "home owned by principal"))
+
 		hasSubid, err := r.HasSubid(name)
 		if err != nil {
 			return nil, fmt.Errorf("check subuid %s: %w", name, err)
@@ -71,6 +88,21 @@ func diffRootless(desired *ir.IR, r Reader, g Gate, conflicted map[string]bool) 
 			"enable linger (user manager runs at boot)", "linger enabled"))
 	}
 	return acts, nil
+}
+
+// homeOwned reports whether u already owns its home. It is treated as not-owned
+// (→ provision) when the home or uid isn't known, so magus asserts ownership
+// rather than assuming it — the conservative choice for a prerequisite podman
+// depends on.
+func homeOwned(r Reader, u ir.User) (bool, error) {
+	if u.HomeDir == "" || u.UID == nil {
+		return false, nil
+	}
+	uid, exists, err := r.HomeOwner(u.HomeDir)
+	if err != nil {
+		return false, err
+	}
+	return exists && uid == *u.UID, nil
 }
 
 // provisionAction renders one rootless-prerequisite row: adopt when present,

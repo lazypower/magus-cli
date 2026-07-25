@@ -28,13 +28,20 @@ type Kind string
 const (
 	KindUser  Kind = "user"
 	KindGroup Kind = "group"
-	// KindSubid and KindLinger are the rootless prerequisites magus *provisions*
-	// (never declared) for a principal that owns rootless workloads — the first
-	// two links of ADR-0003's spine. Their Name is the owning principal. subuid
-	// grants a subordinate uid/gid range (rootless userns); linger keeps the
-	// principal's user@<uid> manager running at boot without a login session.
-	KindSubid  Kind = "subuid"
-	KindLinger Kind = "linger"
+	// KindHome, KindSubid, KindLinger are the rootless prerequisites magus
+	// *provisions* (never declared) for a principal that owns rootless workloads.
+	// Their Name is the owning principal.
+	//
+	// KindHome ensures the principal OWNS its home directory. useradd -m owns a
+	// home it creates, but a home magus adopts (Ignition/install.bu made the
+	// principal at first boot) or one created root-owned by an earlier write is
+	// left root-owned — and rootless podman then cannot initialize its storage
+	// (~/.local/share/containers), so every workload errors at start. Owning the
+	// home is the same kind of derived consequence as subuid/linger, and comes
+	// first in the spine because the writes and podman both need it in place.
+	KindHome   Kind = "home"
+	KindSubid  Kind = "subuid" // subordinate uid/gid range (rootless userns)
+	KindLinger Kind = "linger" // user@<uid> runs at boot without a login session
 )
 
 // Action is what reconciliation will do to one principal.
@@ -100,6 +107,9 @@ type Reader interface {
 	// /var/lib/systemd/linger/<name> marker, which is readable even when logind
 	// is not running (so this probe never depends on the thing it gates).
 	Linger(name string) (bool, error)
+	// HomeOwner returns the owning uid of home and whether home exists — so the
+	// spine can tell an already-owned home (adopt) from a root-owned one (own it).
+	HomeOwner(home string) (uid int, exists bool, err error)
 }
 
 // ActualUser is the observed state of a user (getent passwd + id -Gn).
@@ -137,6 +147,11 @@ type Executor interface {
 	// EnableLinger enables lingering for name (loginctl enable-linger). Idempotent:
 	// re-enabling an already-lingering principal is a clean no-op.
 	EnableLinger(name string) error
+	// EnsureHomeOwned makes name own its home directory (non-recursive chown of
+	// the home to name and its login group; creating the home if absent). Rootless
+	// podman refuses to initialize storage under a home the user does not own.
+	// Idempotent; a no-op re-chown when already owned.
+	EnsureHomeOwned(name, home string) error
 }
 
 // Plan is the ordered set of principal actions a Diff produced.

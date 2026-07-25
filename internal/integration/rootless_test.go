@@ -122,6 +122,51 @@ func TestRootlessActivation(t *testing.T) {
 	}
 }
 
+// TestRootlessAdoptedPrincipalHomeOwned is the home-ownership regression: a
+// principal whose home already exists ROOT-owned (Ignition/install.bu made the
+// account at first boot, or an earlier root-owned write) is ADOPTED by magus.
+// Adoption must still own the home, or rootless podman can't initialize storage
+// under it and every workload errors at start. Asserts stat($HOME)==uid after
+// apply AND that a rootless `podman network create` as the principal succeeds.
+func TestRootlessAdoptedPrincipalHomeOwned(t *testing.T) {
+	c := setup(t, rootlessPolicy)
+	requireUserScope(t, c)
+
+	// Pre-create argus WITHOUT a home (-M), then plant the home root-owned — the
+	// exact bastion shape: an existing account whose home is owned by root.
+	if out, code := c.exec("useradd", "-u", "1000", "-M", "-d", "/var/home/argus", "-s", "/usr/sbin/nologin", "argus"); code != 0 {
+		t.Fatalf("precondition useradd: %s", out)
+	}
+	if out, code := c.exec("mkdir", "-p", "/var/home/argus"); code != 0 {
+		t.Fatalf("precondition mkdir home: %s", out)
+	}
+	if owner := homeOwnerUID(c, "/var/home/argus"); owner != "0" {
+		t.Fatalf("precondition: home should start root-owned, got uid %s", owner)
+	}
+
+	out, _ := c.apply(argusRootlessButane("1000"))
+	// The core assertion: magus owned the adopted principal's home.
+	if owner := homeOwnerUID(c, "/var/home/argus"); owner != "1000" {
+		t.Fatalf("home still not owned by argus (uid %s) after apply — the spine did not own it\n%s", owner, out)
+	}
+
+	// And the consequence that matters: rootless podman can now init storage as
+	// argus (the operation that failed root-owned). Needs the user manager up.
+	if !waitUserManager(c, 1000, 90*time.Second) {
+		t.Fatal("user@1000 never became operational")
+	}
+	if out, code := c.exec("runuser", "-u", "argus", "--", "env", "XDG_RUNTIME_DIR=/run/user/1000",
+		"podman", "network", "create", "probe-net"); code != 0 {
+		t.Fatalf("rootless podman network create failed as argus (home not usable):\n%s", out)
+	}
+}
+
+// homeOwnerUID returns the numeric owner uid of a path inside the container.
+func homeOwnerUID(c *container, path string) string {
+	out, _ := c.exec("stat", "-c", "%u", path)
+	return strings.TrimSpace(out)
+}
+
 // TestRootlessStagedWhenManagerDown is acceptance #2: hold the user manager down
 // (mask user@<uid>) and assert magus reports the workload staged, not activated —
 // never a green that lies — then unmask and re-apply to prove it resumes.
