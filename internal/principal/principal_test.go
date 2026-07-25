@@ -11,13 +11,14 @@ func intp(i int) *int { return &i }
 
 // fakeReader is an in-memory Reader for tests.
 type fakeReader struct {
-	users    map[string]ActualUser
-	uidOwner map[int]string
-	groups   map[string]int
-	gidOwner map[int]string
-	subid    map[string]bool // names with an existing subuid range
-	linger   map[string]bool // names with linger enabled
-	err      error           // if set, every lookup returns it (getent-failure path)
+	users     map[string]ActualUser
+	uidOwner  map[int]string
+	groups    map[string]int
+	gidOwner  map[int]string
+	subid     map[string]bool // names with an existing subuid range
+	linger    map[string]bool // names with linger enabled
+	homeOwner map[string]int  // home path -> owning uid (absent = home doesn't exist)
+	err       error           // if set, every lookup returns it (getent-failure path)
 }
 
 func (f fakeReader) LookupUser(name string) (ActualUser, error) {
@@ -52,6 +53,13 @@ func (f fakeReader) Linger(name string) (bool, error) {
 		return false, f.err
 	}
 	return f.linger[name], nil
+}
+func (f fakeReader) HomeOwner(home string) (int, bool, error) {
+	if f.err != nil {
+		return 0, false, f.err
+	}
+	uid, ok := f.homeOwner[home]
+	return uid, ok, nil
 }
 
 // fakeGate drives the policy surface directly.
@@ -211,6 +219,9 @@ func (e *fakeExecutor) EnsureSubid(name string) error {
 }
 func (e *fakeExecutor) EnableLinger(name string) error {
 	return e.rec("EnableLinger(" + name + ")")
+}
+func (e *fakeExecutor) EnsureHomeOwned(name, home string) error {
+	return e.rec("EnsureHomeOwned(" + name + "," + home + ")")
 }
 
 func has(calls []string, want string) bool {

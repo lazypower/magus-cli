@@ -100,6 +100,94 @@ func TestDiffRootless(t *testing.T) {
 	}
 }
 
+// The spine owns the principal's home first: a root-owned (or missing) home gets
+// a create; an already-owned home adopts. Ordered user ⊳ home ⊳ subuid ⊳ linger.
+func TestDiffRootlessHome(t *testing.T) {
+	in := &ir.IR{
+		Users:    []ir.User{{Name: "argus", UID: intp(1000), HomeDir: "/var/home/argus"}},
+		Quadlets: []ir.Quadlet{userQuadlet("argusd.container", "argus")},
+	}
+
+	// Home root-owned (uid 0) → own it (create).
+	rootHome := fakeReader{homeOwner: map[string]int{"/var/home/argus": 0}}
+	plan, err := Diff(in, rootHome, manages("argus"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := actionOf(plan, KindHome, "argus")
+	if home == nil || home.Action != ActionCreate {
+		t.Errorf("root-owned home → create, got %+v", home)
+	}
+	assertOrder(t, plan, "user:argus", "home:argus", "subuid:argus", "linger:argus")
+
+	// Home already owned by the principal → adopt (no chown).
+	owned := fakeReader{
+		users:     map[string]ActualUser{"argus": {Exists: true, Name: "argus", UID: 1000, Home: "/var/home/argus"}},
+		homeOwner: map[string]int{"/var/home/argus": 1000},
+	}
+	plan2, err := Diff(in, owned, manages("argus"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h := actionOf(plan2, KindHome, "argus"); h == nil || h.Action != ActionAdopt {
+		t.Errorf("owned home → adopt, got %+v", h)
+	}
+}
+
+// Apply runs the home chown for a create, adopts (no chown) when owned.
+func TestApplyHomeOwnership(t *testing.T) {
+	in := &ir.IR{
+		Users:    []ir.User{{Name: "argus", UID: intp(1000), HomeDir: "/var/home/argus"}},
+		Quadlets: []ir.Quadlet{userQuadlet("argusd.container", "argus")},
+	}
+	// Root-owned home → EnsureHomeOwned called with the home path.
+	plan, _ := Diff(in, fakeReader{homeOwner: map[string]int{"/var/home/argus": 0}}, manages("argus"))
+	ex := &fakeExecutor{failOn: map[string]error{}}
+	Apply(plan, in, ex)
+	if !has(ex.calls, "EnsureHomeOwned(argus,/var/home/argus)") {
+		t.Errorf("EnsureHomeOwned not called for a root-owned home: %v", ex.calls)
+	}
+}
+
+func TestOSExecutorEnsureHomeOwned(t *testing.T) {
+	rec := &recorder{}
+	ex := osExecutor{run: rec.run}
+	if err := ex.EnsureHomeOwned("argus", "/var/home/argus"); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.calls) != 2 ||
+		rec.calls[0][0] != "mkdir" || rec.calls[0][2] != "/var/home/argus" ||
+		rec.calls[1][0] != "chown" || rec.calls[1][1] != "argus:" || rec.calls[1][2] != "/var/home/argus" {
+		t.Errorf("EnsureHomeOwned argv = %v (want mkdir -p, then chown argus:)", rec.calls)
+	}
+	// No home → error, no chown.
+	rec2 := &recorder{}
+	if err := (osExecutor{run: rec2.run}).EnsureHomeOwned("argus", ""); err == nil {
+		t.Error("empty home must error")
+	}
+}
+
+func TestHomeOwnerHostRead(t *testing.T) {
+	dir := t.TempDir()
+	uid, exists, err := homeOwner(dir)
+	if err != nil || !exists || uid != os.Getuid() {
+		t.Errorf("homeOwner(%s) = %d,%v,%v want %d,true,nil", dir, uid, exists, err, os.Getuid())
+	}
+	if _, exists, err := homeOwner(dir + "/nope"); exists || err != nil {
+		t.Errorf("missing home → exists=false, no error; got %v,%v", exists, err)
+	}
+}
+
+// actionOf returns the first plan action of the given kind+name, or nil.
+func actionOf(p *Plan, kind Kind, name string) *PrincipalAction {
+	for i := range p.Actions {
+		if p.Actions[i].Kind == kind && p.Actions[i].Name == name {
+			return &p.Actions[i]
+		}
+	}
+	return nil
+}
+
 // A REFUSED owner (its user is a conflict) gets NO subuid/linger provisioning —
 // magus must not enable linger or grant subuid for an identity it refused, or its
 // user manager could start a workload as the refused identity (Codex round-3).

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/lazypower/magus-cli/internal/ir"
 )
@@ -19,14 +20,15 @@ const nologinShell = "/usr/sbin/nologin"
 // Reader; the getent and idGroups seams are injectable so the parsing logic is
 // unit-tested without a live host.
 func OSReader() Reader {
-	return osReader{lookup: getent, idGroups: idGroups, subid: subidPresent, linger: lingerEnabled}
+	return osReader{lookup: getent, idGroups: idGroups, subid: subidPresent, linger: lingerEnabled, homeOwner: homeOwner}
 }
 
 type osReader struct {
-	lookup   func(db, key string) (string, bool, error)
-	idGroups func(name string) ([]string, error)
-	subid    func(name string) (bool, error)
-	linger   func(name string) (bool, error)
+	lookup    func(db, key string) (string, bool, error)
+	idGroups  func(name string) ([]string, error)
+	subid     func(name string) (bool, error)
+	linger    func(name string) (bool, error)
+	homeOwner func(home string) (uid int, exists bool, err error)
 }
 
 func (r osReader) LookupUser(name string) (ActualUser, error) {
@@ -55,8 +57,9 @@ func (r osReader) LookupUser(name string) (ActualUser, error) {
 	return a, nil
 }
 
-func (r osReader) HasSubid(name string) (bool, error) { return r.subid(name) }
-func (r osReader) Linger(name string) (bool, error)   { return r.linger(name) }
+func (r osReader) HasSubid(name string) (bool, error)       { return r.subid(name) }
+func (r osReader) Linger(name string) (bool, error)         { return r.linger(name) }
+func (r osReader) HomeOwner(home string) (int, bool, error) { return r.homeOwner(home) }
 
 func (r osReader) UserByID(uid int) (string, bool, error) {
 	line, found, err := r.lookup("passwd", strconv.Itoa(uid))
@@ -231,6 +234,23 @@ func (e osExecutor) EnableLinger(name string) error {
 	return e.run("loginctl", "enable-linger", name)
 }
 
+// EnsureHomeOwned makes name own its home: create it if absent (root-made, then
+// chowned), then a NON-recursive chown of the home to name and its login group.
+// Non-recursive is deliberate — the home may hold the principal's own data and
+// secrets; magus asserts ownership of the directory podman's storage needs, not
+// of everything under it (the .config quadlet tree is owned separately, bounded).
+// `chown <name>:` sets the owner and the user's LOGIN group without magus having
+// to resolve numeric ids. Idempotent.
+func (e osExecutor) EnsureHomeOwned(name, home string) error {
+	if home == "" {
+		return fmt.Errorf("principal %s has no home dir to own", name)
+	}
+	if err := e.run("mkdir", "-p", home); err != nil {
+		return err
+	}
+	return e.run("chown", name+":", home)
+}
+
 // subidArgs builds the usermod argv that grants name the requested subordinate
 // range(s) of count ids starting at start (same range for uid and gid, the
 // rootless convention). addUID/addGID select which side(s) to add, so an
@@ -327,6 +347,24 @@ func lingerEnabled(name string) (bool, error) {
 		return false, nil
 	}
 	return false, err
+}
+
+// homeOwner returns the owning uid of home and whether it exists — so the spine
+// can distinguish an already-owned home (adopt, no chown) from a root-owned one
+// (own it). A missing home is exists=false, not an error.
+func homeOwner(home string) (int, bool, error) {
+	fi, err := os.Stat(home)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false, fmt.Errorf("stat %s: no unix owner info", home)
+	}
+	return int(st.Uid), true, nil
 }
 
 // userAddArgs builds the useradd argv for u, applying the safe-default nologin

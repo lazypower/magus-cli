@@ -104,6 +104,15 @@ func applyOne(a PrincipalAction, users map[string]ir.User, groups map[string]ir.
 	}
 
 	switch a.Kind {
+	case KindHome:
+		// Assert the principal owns its home (idempotent chown). A failure blocks
+		// the owner downstream — its workload stages rather than erroring at podman.
+		if err := ex.EnsureHomeOwned(a.Name, users[a.Name].HomeDir); err != nil {
+			return errored(oc, err)
+		}
+		oc.Status, oc.Reason = StatusApplied, a.Reason
+		return oc
+
 	case KindSubid:
 		// Idempotent provision (detect-then-provision lives in the executor), so
 		// running it is safe even when useradd auto-allocated a range earlier in
