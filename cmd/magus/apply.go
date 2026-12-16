@@ -198,6 +198,7 @@ func runApply(args []string) int {
 		uOutcomes := apply.ReconcileUserWorkloads(apply.UserWorkloads{
 			IR:      parsed,
 			Changed: appliedPaths(result),
+			Mutated: mutatedPaths(result),
 			Refused: refusedPaths(result),
 			Blocked: blockedOwners(pplan, presult),
 			Chown:   w,
@@ -278,6 +279,23 @@ func appliedPaths(result *apply.Result) map[string]bool {
 	out := map[string]bool{}
 	for _, oc := range result.Outcomes {
 		if oc.Status == apply.StatusApplied {
+			out[oc.Path] = true
+		}
+	}
+	return out
+}
+
+// mutatedPaths is the set of paths whose content this apply created, updated,
+// or deleted. Adopts are excluded: taking ownership of bytes already on disk
+// changes nothing a consumer reads, so it must not restart one.
+func mutatedPaths(result *apply.Result) map[string]bool {
+	out := map[string]bool{}
+	for _, oc := range result.Outcomes {
+		if oc.Status != apply.StatusApplied {
+			continue
+		}
+		switch oc.Action {
+		case diff.ActionCreate, diff.ActionUpdate, diff.ActionDelete:
 			out[oc.Path] = true
 		}
 	}

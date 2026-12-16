@@ -377,6 +377,10 @@ func LoadButane(source string, allowInsecureHTTP bool) (*IR, []string, error) {
 		})
 	}
 
+	if err := validateConsumes(out); err != nil {
+		return nil, warnings, err
+	}
+
 	return out, warnings, nil
 }
 

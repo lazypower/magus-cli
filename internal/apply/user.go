@@ -31,6 +31,7 @@ type Chowner interface {
 type UserWorkloads struct {
 	IR      *ir.IR
 	Changed map[string]bool   // source paths written this apply (start vs no-op)
+	Mutated map[string]bool   // paths created/updated/deleted this apply → restart their consumers
 	Refused map[string]bool   // source paths magus did NOT reconcile (conflict/skip/error) → never activate
 	Blocked map[string]string // owner -> reason its principal is not reconciled (conflict/error) → stage, never activate
 	Chown   Chowner           // owns the config tree, bounded below the home
@@ -52,7 +53,9 @@ type UserWorkloads struct {
 // changed carries the source paths this apply actually wrote (from the system
 // apply Result), so an unchanged, already-running workload is a no-op and only a
 // changed or not-yet-started one is (re)started — the same idempotence the system
-// quadlet path has.
+// quadlet path has. mutated carries the files whose content this apply changed;
+// a running workload that consumes one (diff.ConsumedFiles) restarts, the user
+// scope's equivalent of the system graph's notify edge.
 func ReconcileUserWorkloads(w UserWorkloads) []Outcome {
 	if w.NewUser == nil {
 		return nil
@@ -103,7 +106,7 @@ func ReconcileUserWorkloads(w UserWorkloads) []Outcome {
 			continue
 		}
 
-		outcomes = append(outcomes, reconcileOwnerWorkloads(quads, w.Changed, w.Refused, w.NewUser(owner, uid))...)
+		outcomes = append(outcomes, reconcileOwnerWorkloads(quads, w.Changed, consumedChanges(w.IR, w.Mutated), w.Refused, w.NewUser(owner, uid))...)
 	}
 	return outcomes
 }
@@ -189,7 +192,7 @@ func userHomes(in *ir.IR) map[string]string {
 // user generator is reloaded once if any source changed, then services are
 // (re)started in dependency order: networks/volumes before the containers that
 // reference them.
-func reconcileOwnerWorkloads(quads []ir.Quadlet, changed, refused map[string]bool, um systemd.UserManager) []Outcome {
+func reconcileOwnerWorkloads(quads []ir.Quadlet, changed map[string]bool, consumed func(ir.Quadlet) string, refused map[string]bool, um systemd.UserManager) []Outcome {
 	// A quadlet whose SOURCE magus did not reconcile this apply (a conflict it
 	// refused to write, a skip, an error) is staged, never activated: magus must
 	// not start a service the user generator produced from content magus itself
@@ -229,15 +232,16 @@ func reconcileOwnerWorkloads(quads []ir.Quadlet, changed, refused map[string]boo
 	}
 
 	for _, q := range activatable {
-		out = append(out, activateOne(q, changed[q.Path], um))
+		out = append(out, activateOne(q, changed[q.Path], consumed(q), um))
 	}
 	return out
 }
 
 // activateOne (re)starts a single user quadlet's generated service: start when
-// inactive, restart when active and its source changed, no-op when active and
+// inactive, restart when active and its source or a file it consumes changed
+// (consumedChange names that file, "" when none did), no-op when active and
 // unchanged — mirroring reconcileQuadletState for user scope.
-func activateOne(q ir.Quadlet, sourceChanged bool, um systemd.UserManager) Outcome {
+func activateOne(q ir.Quadlet, sourceChanged bool, consumedChange string, um systemd.UserManager) Outcome {
 	svc, err := diff.QuadletGeneratedService(q.Name)
 	if err != nil {
 		return userOutcome(q, diff.ActionError, StatusErrored, "", err)
@@ -249,13 +253,35 @@ func activateOne(q ir.Quadlet, sourceChanged bool, um systemd.UserManager) Outco
 			return userSvcOutcome(svc, diff.ActionUpdate, StatusErrored, "start", err)
 		}
 		return userSvcOutcome(svc, diff.ActionUpdate, StatusApplied, "started (user@)", nil)
-	case sourceChanged:
+	case sourceChanged || consumedChange != "":
 		if err := um.Restart(svc); err != nil {
 			return userSvcOutcome(svc, diff.ActionUpdate, StatusErrored, "restart", err)
+		}
+		if !sourceChanged {
+			return userSvcOutcome(svc, diff.ActionUpdate, StatusApplied, "restarted (user@): consumes "+consumedChange, nil)
 		}
 		return userSvcOutcome(svc, diff.ActionUpdate, StatusApplied, "restarted (user@)", nil)
 	default:
 		return userSvcOutcome(svc, diff.ActionSkip, StatusUnchanged, "already active", nil)
+	}
+}
+
+// consumedChanges returns, for a quadlet, the first file it consumes that this
+// apply mutated ("" when none). Only files the IR declares bind — the same
+// soft-edge rule the system graph applies — so a mutated path the IR never
+// declared can't restart anything.
+func consumedChanges(in *ir.IR, mutated map[string]bool) func(ir.Quadlet) string {
+	declared := make(map[string]bool, len(in.Files))
+	for _, f := range in.Files {
+		declared[f.Path] = true
+	}
+	return func(q ir.Quadlet) string {
+		for _, c := range diff.ConsumedFiles(string(q.Contents)) {
+			if declared[c.Path] && mutated[c.Path] {
+				return c.Path
+			}
+		}
+		return ""
 	}
 }
 
