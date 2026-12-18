@@ -316,8 +316,8 @@ func (ex *executor) visitUnitService(n string) []Outcome {
 	if ev == nil {
 		ev = &unitEvents{}
 	}
-	notified := anyTrue(ex.notifyInto[n], ex.changed)
-	outcomes := reconcileServiceState(u.Name, u.Enabled, ev, notified, ex.sd)
+	notifiedBy := firstChanged(ex.notifyInto[n], ex.changed)
+	outcomes := reconcileServiceState(u.Name, u.Enabled, ev, notifiedBy, ex.sd)
 	ex.failed[n] = anyFailed(outcomes)
 	return outcomes
 }
@@ -329,8 +329,8 @@ func (ex *executor) visitQuadletService(n string) []Outcome {
 	if ev == nil {
 		ev = &unitEvents{}
 	}
-	notified := anyTrue(ex.notifyInto[n], ex.changed)
-	outcomes := reconcileQuadletState(qn.service, ev, notified, ex.sd)
+	notifiedBy := firstChanged(ex.notifyInto[n], ex.changed)
+	outcomes := reconcileQuadletState(qn.service, ev, notifiedBy, ex.sd)
 	ex.failed[n] = anyFailed(outcomes)
 	return outcomes
 }
@@ -410,12 +410,18 @@ func firstFailed(preds []string, failed map[string]bool) (string, bool) {
 // the reload OR-join over changed triggers and the notify test over changed
 // sources).
 func anyTrue(preds []string, m map[string]bool) bool {
+	return firstChanged(preds, m) != ""
+}
+
+// firstChanged returns the first predecessor marked changed, "" when none — the
+// consumed file a notified service names as its restart cause.
+func firstChanged(preds []string, m map[string]bool) string {
 	for _, p := range preds {
 		if m[p] {
-			return true
+			return p
 		}
 	}
-	return false
+	return ""
 }
 
 // anyFailed reports whether any outcome errored or skipped — a service node's
@@ -880,11 +886,12 @@ func recordUnitEvent(ev *unitEvents, action diff.Action, isBody bool) {
 //	true  → ensure enabled
 //	false → ensure disabled
 //
-// notified is true when a graph notify source the service consumes (an
-// EnvironmentFile=) changed this apply. It forces a restart-if-active even when
+// notifiedBy names a graph notify source the service consumes (an
+// EnvironmentFile= or X-Magus-Consumes= file) that changed this apply, "" when
+// none did. It forces a restart-if-active even when
 // the unit's own body did not change — the config-propagation the phase pipeline
 // could not express.
-func reconcileServiceState(serviceName string, desiredEnabled *bool, ev *unitEvents, notified bool, sd systemd.Manager) []Outcome {
+func reconcileServiceState(serviceName string, desiredEnabled *bool, ev *unitEvents, notifiedBy string, sd systemd.Manager) []Outcome {
 	if ev.bodyDeleted {
 		// Stop+disable already happened when the body-delete node ran.
 		return nil
@@ -908,7 +915,7 @@ func reconcileServiceState(serviceName string, desiredEnabled *bool, ev *unitEve
 	// systemctl call) — but only when there's actually a decision to make: a
 	// unit whose enablement is undeclared (nil), whose content didn't change,
 	// and which no notify source touched needs no query at all.
-	if desiredEnabled == nil && !ev.hasContentMut && !notified {
+	if desiredEnabled == nil && !ev.hasContentMut && notifiedBy == "" {
 		return outcomes
 	}
 	status, err := sd.Show(serviceName)
@@ -941,15 +948,15 @@ func reconcileServiceState(serviceName string, desiredEnabled *bool, ev *unitEve
 	// Restart-if-active for content changes or a notified config change
 	// (excludes adopts and skips). Inactive services are rewritten only — the
 	// new content/config takes effect on next start. Logged for visibility.
-	if ev.hasContentMut || notified {
+	if ev.hasContentMut || notifiedBy != "" {
 		if err == nil && status.IsActive() {
-			outcomes = append(outcomes, unitOutcome(serviceName, restartReason(ev.hasContentMut), sd.Restart(serviceName)))
+			outcomes = append(outcomes, unitOutcome(serviceName, restartReason(ev.hasContentMut, notifiedBy), sd.Restart(serviceName)))
 		} else {
 			outcomes = append(outcomes, Outcome{
 				Path:   serviceName,
 				Action: diff.ActionUpdate,
 				Status: StatusApplied,
-				Reason: deferReason(ev.hasContentMut),
+				Reason: deferReason(ev.hasContentMut, notifiedBy),
 			})
 		}
 	}
@@ -958,21 +965,21 @@ func reconcileServiceState(serviceName string, desiredEnabled *bool, ev *unitEve
 }
 
 // restartReason names why a live service was restarted: its own content, or a
-// notified EnvironmentFile= it consumes. The content wording is unchanged from
-// the pre-graph pipeline.
-func restartReason(contentMut bool) string {
+// consumed file that changed. The content wording is unchanged from the
+// pre-graph pipeline.
+func restartReason(contentMut bool, notifiedBy string) string {
 	if contentMut {
 		return "restart"
 	}
-	return "restart (EnvironmentFile= changed)"
+	return "restart: consumes " + notifiedBy
 }
 
 // deferReason names why an inactive service was left for next start.
-func deferReason(contentMut bool) string {
+func deferReason(contentMut bool, notifiedBy string) string {
 	if contentMut {
 		return "content updated, inactive — change takes effect on next start"
 	}
-	return "environment changed, inactive — change takes effect on next start"
+	return "consumes " + notifiedBy + ", inactive — change takes effect on next start"
 }
 
 // reconcileQuadletState drives a quadlet's *generated* .service. Unlike units,
@@ -980,7 +987,7 @@ func deferReason(contentMut bool) string {
 // is no enablement reconciliation: magus starts the service on first creation
 // (boot persistence is the generator's job, from the quadlet's [Install]) and
 // restarts it if active when the source content changes.
-func reconcileQuadletState(serviceName string, ev *unitEvents, notified bool, sd systemd.Manager) []Outcome {
+func reconcileQuadletState(serviceName string, ev *unitEvents, notifiedBy string, sd systemd.Manager) []Outcome {
 	if ev.bodyDeleted {
 		return nil // stop happened when the delete node ran
 	}
@@ -995,16 +1002,16 @@ func reconcileQuadletState(serviceName string, ev *unitEvents, notified bool, sd
 		return outcomes
 	}
 
-	if ev.hasContentMut || notified {
+	if ev.hasContentMut || notifiedBy != "" {
 		status, _ := sd.Show(serviceName)
 		if status.IsActive() {
-			outcomes = append(outcomes, unitOutcome(serviceName, restartReason(ev.hasContentMut), sd.Restart(serviceName)))
+			outcomes = append(outcomes, unitOutcome(serviceName, restartReason(ev.hasContentMut, notifiedBy), sd.Restart(serviceName)))
 		} else {
 			outcomes = append(outcomes, Outcome{
 				Path:   serviceName,
 				Action: diff.ActionUpdate,
 				Status: StatusApplied,
-				Reason: deferReason(ev.hasContentMut),
+				Reason: deferReason(ev.hasContentMut, notifiedBy),
 			})
 		}
 	}

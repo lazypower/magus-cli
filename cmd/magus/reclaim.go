@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -195,6 +196,7 @@ func runReclaim(args []string) int {
 		}
 		// A rewritten unit/quadlet is stale to systemd until daemon-reload.
 		reloadAfterUnitWrite(declared.diffKind, target)
+		refreshConsumers(systemd.OS(), os.Stdout, parsed, declared.diffKind, target)
 	}
 
 	// Transition manifest entry to active. Hash is updated to whatever now
@@ -239,6 +241,50 @@ func reloadAfterUnitWrite(kind diff.Kind, target string) {
 		if svc, err := diff.QuadletGeneratedService(filepath.Base(target)); err == nil {
 			restartIfActive(systemd.OS(), svc)
 		}
+	}
+}
+
+// refreshConsumers restarts the active system services that consume a file
+// adopt or reclaim just rewrote, the same restart-if-active apply gives a
+// changed consumed file. A later apply sees matching content and would never
+// restart them. Rootless consumers are reached only through their principal's
+// user manager, which these commands don't drive, so they are named instead.
+func refreshConsumers(sd systemd.Manager, out io.Writer, in *ir.IR, kind diff.Kind, target string) {
+	if kind != diff.KindFile {
+		return
+	}
+	consumes := func(bodies ...string) bool {
+		for _, body := range bodies {
+			for _, c := range diff.ConsumedFiles(body) {
+				if c.Path == target {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, u := range in.Units {
+		bodies := []string{u.Contents}
+		for _, di := range u.DropIns {
+			bodies = append(bodies, di.Contents)
+		}
+		if consumes(bodies...) {
+			restartIfActive(sd, u.Name)
+		}
+	}
+	for _, q := range in.Quadlets {
+		if !consumes(string(q.Contents)) {
+			continue
+		}
+		svc, err := diff.QuadletGeneratedService(q.Name)
+		if err != nil {
+			continue
+		}
+		if q.Scope == ir.ScopeUser {
+			fmt.Fprintf(out, "  note: %s (user %s) consumes %s and was not restarted; restart it to pick up the change\n", svc, q.Owner, target)
+			continue
+		}
+		restartIfActive(sd, svc)
 	}
 }
 

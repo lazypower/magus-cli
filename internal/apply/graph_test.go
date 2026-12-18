@@ -52,17 +52,88 @@ func TestNotifyRestartsConsumerOnEnvFileChange(t *testing.T) {
 	if !containsCall(sd.Calls(), "Restart(magus-app.service)") {
 		t.Fatalf("env-file change did not restart the consumer (the notify gap): %v", sd.Calls())
 	}
-	// The restart outcome must attribute itself to the EnvironmentFile, so an
-	// operator can see the config change was the cause, not a phantom body edit.
+	// The restart outcome must name the consumed file, so an operator can see
+	// the config change was the cause, not a phantom body edit.
 	var found bool
 	for _, oc := range r.Outcomes {
-		if oc.Path == "magus-app.service" && strings.Contains(oc.Reason, "EnvironmentFile") {
+		if oc.Path == "magus-app.service" && oc.Reason == "restart: consumes /etc/core/app.env" {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("restart not attributed to EnvironmentFile=: %+v", r.Outcomes)
+		t.Errorf("restart not attributed to /etc/core/app.env: %+v", r.Outcomes)
 	}
+}
+
+// consumesBody declares its config file with X-Magus-Consumes= only; nothing in
+// [Service] names the path.
+const consumesBody = "[Unit]\nDescription=declared consumer\nX-Magus-Consumes=/etc/core/app.conf\n[Service]\nExecStart=/bin/foo\n"
+
+// consumesFixture runs an apply where only app.conf changed, with the declared
+// consumer in the given active state.
+func consumesFixture(t *testing.T, active bool) (*Result, *systemd.Fake) {
+	t.Helper()
+	w := newMemWriter()
+	sd := systemd.NewFake()
+	sd.SetEnablement("magus-app.service", systemd.EnablementEnabled)
+	sd.SetActive("magus-app.service", active)
+	unitPath := diff.UnitPath("magus-app.service")
+	w.preload(unitPath, memFile{contents: []byte(consumesBody), mode: 0o644})
+	w.preload("/etc/core/app.conf", memFile{contents: []byte("old\n"), mode: 0o644})
+	m := manifest.New()
+	m.PutActive(unitPath, manifest.KindUnit, diff.HashContent([]byte(consumesBody), diff.KindUnit), manifest.OriginCreate, time.Now())
+	m.PutActive("/etc/core/app.conf", manifest.KindFile, diff.HashContent([]byte("old\n"), diff.KindFile), manifest.OriginCreate, time.Now())
+	in := &ir.IR{
+		Files: []ir.File{{Path: "/etc/core/app.conf", Mode: 0o644, Contents: []byte("new\n")}},
+		Units: []ir.Unit{{Name: "magus-app.service", Contents: consumesBody}},
+	}
+	plan, _ := diff.Compute(in, m, w)
+	return Apply(plan, in, w, m, sd, time.Now()), sd
+}
+
+// TestConsumesRestartNamesDeclaredFile: a change to a file declared only by
+// X-Magus-Consumes= restarts the active consumer once, and the outcome names
+// that file rather than EnvironmentFile=.
+func TestConsumesRestartNamesDeclaredFile(t *testing.T) {
+	r, sd := consumesFixture(t, true)
+	if r.ExitCode() != 0 {
+		t.Fatalf("exit = %d; outcomes: %+v", r.ExitCode(), r.Outcomes)
+	}
+	var restarts int
+	for _, c := range sd.Calls() {
+		if c == "Restart(magus-app.service)" {
+			restarts++
+		}
+	}
+	if restarts != 1 {
+		t.Fatalf("want exactly one restart, got %d: %v", restarts, sd.Calls())
+	}
+	for _, oc := range r.Outcomes {
+		if oc.Path == "magus-app.service" {
+			if oc.Reason != "restart: consumes /etc/core/app.conf" {
+				t.Fatalf("reason = %q", oc.Reason)
+			}
+			return
+		}
+	}
+	t.Fatalf("no service outcome: %+v", r.Outcomes)
+}
+
+// TestConsumesLeavesStoppedConsumerStopped: the same change with the consumer
+// inactive neither starts nor restarts it, and says so.
+func TestConsumesLeavesStoppedConsumerStopped(t *testing.T) {
+	r, sd := consumesFixture(t, false)
+	for _, c := range sd.Calls() {
+		if strings.Contains(c, "magus-app.service") && (strings.HasPrefix(c, "Start") || strings.HasPrefix(c, "Restart") || strings.HasPrefix(c, "EnableNow")) {
+			t.Fatalf("stopped consumer was touched: %v", sd.Calls())
+		}
+	}
+	for _, oc := range r.Outcomes {
+		if oc.Path == "magus-app.service" && strings.HasPrefix(oc.Reason, "consumes /etc/core/app.conf, inactive") {
+			return
+		}
+	}
+	t.Fatalf("no deferred outcome naming the file: %+v", r.Outcomes)
 }
 
 // TestNotifyQuietWhenEnvFileUnchanged is the control: identical topology, but the

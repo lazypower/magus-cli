@@ -107,7 +107,17 @@ set magus already reconciles, under the gates that already apply:
   can't restart anything, because magus never makes that write.
 
 The restart is `restart`-if-active, never `start`; a consumed-file change does not
-bring up a service someone stopped.
+bring up a service someone stopped. This does not change how magus activates
+rootless quadlets: apply already starts an inactive user quadlet's service on
+every run, because magus is that service's activator (ADR-0003). Consumption adds
+no start on either path.
+
+`magus adopt` and `magus reclaim --force` rewrite a file outside an apply, and a
+later apply sees matching content and never restarts its consumers. So when either
+command rewrites a declared file, it restarts the active system services that
+consume it, as both already do for a unit or quadlet they rewrite. Rootless
+consumers are reached only through their principal's user manager, which those
+commands don't drive; they print the service and owner instead.
 
 ## What this does not do
 
@@ -116,6 +126,11 @@ bring up a service someone stopped.
 - No reload action. Restart is the only refresh, as in ADR-0002.
 - No consumption of a quadlet source by another quadlet; quadlet-to-quadlet
   ordering stays with the existing `Network=`/`Volume=` require edges.
+- No restart when a consumed file is deleted. An `X-Magus-Consumes=` file can't
+  be deleted while declared, because the declaration must name a declared file.
+  An `EnvironmentFile=` whose file leaves the declaration is a soft edge that
+  disappears with it, as before this ADR; restarting a service whose required
+  environment file is gone would fail it.
 - The plan output does not yet show a disruption column (ADR-0002 deferred it).
   `magus graph` previews system-scope restarts; user-scope restarts are visible
   only in the apply outcome.
