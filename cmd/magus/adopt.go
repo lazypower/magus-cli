@@ -146,12 +146,12 @@ func runAdopt(args []string) int {
 	}
 	// A rewritten unit/quadlet is stale to systemd until daemon-reload.
 	reloadAfterUnitWrite(declared.diffKind, target)
-	refreshConsumers(systemd.OS(), os.Stdout, parsed, declared.diffKind, target)
+	restartFailed := refreshConsumers(systemd.OS(), os.Stdout, parsed, m, declared.diffKind, target)
 	m.PutActive(target, manifestKind(declared.diffKind), declared_, manifest.OriginForceAdopt, time.Now().UTC())
 	if err := m.Save(*manifestPath); err != nil {
 		fmt.Fprintf(os.Stderr, "error: save manifest: %v\n", err)
 		return 1
 	}
 	fmt.Printf("  ✓ %s  (rewrote, recorded in manifest)\n", target)
-	return 0
+	return consumerRestartExit(restartFailed)
 }

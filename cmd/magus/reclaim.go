@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/lazypower/magus-cli/internal/diff"
@@ -188,6 +189,7 @@ func runReclaim(args []string) int {
 	}
 	fmt.Println()
 
+	var restartFailed []string
 	if *force && mismatchedFromIR {
 		// Containment already verified above (unconditionally).
 		if err := w.WriteFile(target, declared.contents, declared.mode, declared.uid, declared.gid); err != nil {
@@ -196,7 +198,7 @@ func runReclaim(args []string) int {
 		}
 		// A rewritten unit/quadlet is stale to systemd until daemon-reload.
 		reloadAfterUnitWrite(declared.diffKind, target)
-		refreshConsumers(systemd.OS(), os.Stdout, parsed, declared.diffKind, target)
+		restartFailed = refreshConsumers(systemd.OS(), os.Stdout, parsed, m, declared.diffKind, target)
 	}
 
 	// Transition manifest entry to active. Hash is updated to whatever now
@@ -217,7 +219,18 @@ func runReclaim(args []string) int {
 		return 1
 	}
 	fmt.Printf("  ✓ %s  (state: orphaned → active)\n", target)
-	return 0
+	return consumerRestartExit(restartFailed)
+}
+
+// consumerRestartExit turns failed consumer restarts into a failing exit. The
+// rewrite is already recorded, so no later apply retries the restart; the
+// operator has to.
+func consumerRestartExit(failed []string) int {
+	if len(failed) == 0 {
+		return 0
+	}
+	fmt.Fprintf(os.Stderr, "error: file rewritten, but %d consumer(s) did not restart: %s\n", len(failed), strings.Join(failed, ", "))
+	return 1
 }
 
 // reloadAfterUnitWrite makes systemd pick up a unit or quadlet that adopt or
@@ -247,33 +260,44 @@ func reloadAfterUnitWrite(kind diff.Kind, target string) {
 // refreshConsumers restarts the active system services that consume a file
 // adopt or reclaim just rewrote, the same restart-if-active apply gives a
 // changed consumed file. A later apply sees matching content and would never
-// restart them. Rootless consumers are reached only through their principal's
-// user manager, which these commands don't drive, so they are named instead.
-func refreshConsumers(sd systemd.Manager, out io.Writer, in *ir.IR, kind diff.Kind, target string) {
+// restart them. Only a consumer whose declaring unit, drop-in, or quadlet magus
+// owns as declared counts: an installed body that differs may not read the file.
+// Rootless consumers are reached only through their principal's user manager,
+// which these commands don't drive, so they are named instead. It returns the
+// services whose restart failed.
+func refreshConsumers(sd systemd.Manager, out io.Writer, in *ir.IR, m *manifest.Manifest, kind diff.Kind, target string) []string {
 	if kind != diff.KindFile {
-		return
+		return nil
 	}
-	consumes := func(bodies ...string) bool {
-		for _, body := range bodies {
-			for _, c := range diff.ConsumedFiles(body) {
-				if c.Path == target {
-					return true
-				}
+	declares := func(path, body string, k diff.Kind) bool {
+		for _, c := range diff.ConsumedFiles(body) {
+			if c.Path == target {
+				e, ok := m.Get(path)
+				return ok && e.State == manifest.StateActive && e.Hash == diff.HashContent([]byte(body), k)
 			}
 		}
 		return false
 	}
-	for _, u := range in.Units {
-		bodies := []string{u.Contents}
-		for _, di := range u.DropIns {
-			bodies = append(bodies, di.Contents)
+	var failed []string
+	restart := func(svc string) {
+		if status, _ := sd.Show(svc); status.IsActive() {
+			if err := sd.Restart(svc); err != nil {
+				fmt.Fprintf(os.Stderr, "error: restart %s (consumes %s): %v\n", svc, target, err)
+				failed = append(failed, svc)
+			}
 		}
-		if consumes(bodies...) {
-			restartIfActive(sd, u.Name)
+	}
+	for _, u := range in.Units {
+		consumer := declares(diff.UnitPath(u.Name), u.Contents, diff.KindUnit)
+		for _, di := range u.DropIns {
+			consumer = consumer || declares(diff.DropInPath(u.Name, di.Name), di.Contents, diff.KindUnit)
+		}
+		if consumer {
+			restart(u.Name)
 		}
 	}
 	for _, q := range in.Quadlets {
-		if !consumes(string(q.Contents)) {
+		if !declares(q.Path, string(q.Contents), diff.KindQuadlet) {
 			continue
 		}
 		svc, err := diff.QuadletGeneratedService(q.Name)
@@ -284,8 +308,9 @@ func refreshConsumers(sd systemd.Manager, out io.Writer, in *ir.IR, kind diff.Ki
 			fmt.Fprintf(out, "  note: %s (user %s) consumes %s and was not restarted; restart it to pick up the change\n", svc, q.Owner, target)
 			continue
 		}
-		restartIfActive(sd, svc)
+		restart(svc)
 	}
+	return failed
 }
 
 // reloadFailed runs daemon-reload and reports (with a warning) whether it
