@@ -68,7 +68,7 @@ func Derive(plan *diff.Plan, in *ir.IR) *graph.Graph {
 type builder struct {
 	g *graph.Graph
 
-	declaredFiles map[string]bool // ir.File paths — targets of EnvironmentFile= edges
+	declaredFiles map[string]bool // ir.File paths — targets of consumption (notify) edges
 	declaredQuads map[string]bool // ir.Quadlet names — targets of Network=/Volume= edges
 	userQuadPaths map[string]bool // user-scope quadlet source paths — excluded from the system reload
 
@@ -207,10 +207,11 @@ func (b *builder) referenceEdges(in *ir.IR) {
 	}
 }
 
-// notifyEdges: a managed file consumed via EnvironmentFile= by a unit/quadlet
-// notifies that service (notify) — if the file changed, the consumer refreshes.
-// This is the change-propagation the phase pipeline can't express and the gap
-// B3's walk closes. Soft-edge: only when the referenced path is a declared file.
+// notifyEdges: a managed file a unit/quadlet consumes (diff.ConsumedFiles:
+// EnvironmentFile= or an X-Magus-Consumes= declaration) notifies that service
+// (notify) — if the file changed, the consumer refreshes. This is the
+// change-propagation the phase pipeline can't express and the gap B3's walk
+// closes. Soft-edge: only when the referenced path is a declared file.
 func (b *builder) notifyEdges(in *ir.IR) {
 	for _, u := range in.Units {
 		sid := b.unitService[u.Name]
@@ -230,9 +231,9 @@ func (b *builder) notifyFrom(contents, service string) {
 	if service == "" {
 		return
 	}
-	for _, ef := range envFiles(contents) {
-		if b.declaredFiles[ef] {
-			b.g.AddEdge(ef, service, graph.Notify, "EnvironmentFile= reference")
+	for _, c := range diff.ConsumedFiles(contents) {
+		if b.declaredFiles[c.Path] {
+			b.g.AddEdge(c.Path, service, graph.Notify, c.Key+"= reference")
 		}
 	}
 }
@@ -330,16 +331,6 @@ func quadletRefs(contents []byte) []string {
 	}
 	for _, v := range diff.UnitValues(string(contents), "Volume") {
 		out = append(out, strings.SplitN(v, ":", 2)[0])
-	}
-	return out
-}
-
-// envFiles extracts the EnvironmentFile= paths from a unit/quadlet body,
-// stripping systemd's optional-file "-" prefix.
-func envFiles(contents string) []string {
-	var out []string
-	for _, v := range diff.UnitValues(contents, "EnvironmentFile") {
-		out = append(out, strings.TrimPrefix(v, "-"))
 	}
 	return out
 }

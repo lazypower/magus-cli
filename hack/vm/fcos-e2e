@@ -14,7 +14,10 @@
 #   day1.bu      Butane consumed by BOTH Ignition (rendered, merged at boot)
 #                and magus (day-1 source). This duality is the point.
 #   day2.bu      Mutated declaration (content changes, additions, omissions).
+#   day3.bu      Optional second mutation, applied after day 2.
 #   policy.yaml  The policy magus runs under (installed to /etc/magus/).
+#   assert.sh    Optional post-conditions, run after each stage with
+#                MAGUS_STAGE=day2|day3|reboot.
 #
 # The magus binary must be built for the guest: GOOS=linux GOARCH=<arch>.
 
@@ -103,6 +106,7 @@ put "$magus" magus
 put "$fixture/policy.yaml" policy.yaml
 put "$fixture/day1.bu" day1.bu
 put "$fixture/day2.bu" day2.bu
+[ -f "$fixture/day3.bu" ] && put "$fixture/day3.bu" day3.bu
 run sudo install -m0755 magus /usr/local/bin/magus       # /usr/local → /var (writable on ostree)
 run sudo install -D -m0644 policy.yaml /etc/magus/policy.yaml
 run sudo mkdir -p /var/lib/magus
@@ -126,15 +130,41 @@ expect 0 "plan day1 idempotent"     sudo magus plan day1.bu
 expect 0 "apply day1 idempotent"    sudo magus apply --yes day1.bu
 expect 0 "status --check converged" sudo magus status --check
 
-# ---- 5. day 2: mutate, converge -------------------------------------------
-expect 2 "plan day2 has pending"    sudo magus plan day2.bu
-expect 0 "apply day2"               sudo magus apply --yes day2.bu
-expect 0 "plan day2 idempotent"     sudo magus plan day2.bu
+# converge <label> <bu> — apply the way the reconcile timer does: exit 2 means
+# staged, not activated (a new rootless principal's user manager is still
+# coming up), so re-apply until exit 0. Any other exit is a failure.
+converge() {
+  local label="$1" bu="$2" rc tick
+  for tick in 1 2 3 4 5 6; do
+    rc=0; run sudo magus apply --yes "$bu" || rc=$?
+    if [ "$rc" -eq 0 ]; then log "ok: $label converged (tick $tick)"; return 0; fi
+    [ "$rc" -eq 2 ] || die "$label: apply exited $rc"
+    sleep 5
+  done
+  die "$label: still staged after $tick ticks"
+}
 
-# fixture-specific post-conditions (optional hook)
-if [ -x "$fixture/assert.sh" ]; then
-  log "running fixture assertions…"
-  MAGUS_SSH_KEY="$key" MAGUS_SSH_PORT="$port" "$fixture/assert.sh" || die "fixture assert.sh failed"
+# assert_stage <stage> — fixture post-conditions (optional hook).
+assert_stage() {
+  [ -x "$fixture/assert.sh" ] || return 0
+  log "running fixture assertions ($1)…"
+  MAGUS_SSH_KEY="$key" MAGUS_SSH_PORT="$port" MAGUS_STAGE="$1" "$fixture/assert.sh" \
+    || die "fixture assert.sh failed ($1)"
+}
+
+# ---- 5. day 2 (and optional day 3): mutate, converge ----------------------
+last=day2.bu
+expect 2 "plan day2 has pending"    sudo magus plan day2.bu
+converge "apply day2" day2.bu
+expect 0 "plan day2 idempotent"     sudo magus plan day2.bu
+assert_stage day2
+
+if [ -f "$fixture/day3.bu" ]; then
+  last=day3.bu
+  expect 2 "plan day3 has pending"  sudo magus plan day3.bu
+  converge "apply day3" day3.bu
+  expect 0 "plan day3 idempotent"   sudo magus plan day3.bu
+  assert_stage day3
 fi
 
 # ---- 6. optional: the spec's unit of correctness ---------------------------
@@ -143,12 +173,10 @@ if [ "$reboot" = yes ]; then
   run sudo systemctl reboot || true      # connection drops; that's the point
   sleep 5
   wait_ssh "$key" "$port" 300 || die "guest did not come back from reboot (see $console)"
-  expect 0 "post-reboot plan day2 converged" sudo magus plan day2.bu
+  expect 0 "post-reboot plan $last converged" sudo magus plan "$last"
   expect 0 "post-reboot status --check"      sudo magus status --check
-  if [ -x "$fixture/assert.sh" ]; then
-    MAGUS_SSH_KEY="$key" MAGUS_SSH_PORT="$port" "$fixture/assert.sh" || die "post-reboot assert.sh failed"
-  fi
+  assert_stage reboot
 fi
 
 suffix=converged; [ "$reboot" = yes ] && suffix="reboot-converged"
-log "PASS: full lifecycle (pave → adopt → idempotent → day-2 → $suffix)"
+log "PASS: full lifecycle (pave → adopt → idempotent → ${last%.bu} → $suffix)"

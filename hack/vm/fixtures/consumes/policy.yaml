@@ -1,0 +1,22 @@
+# Policy for the consumes e2e fixture: system units in the magus-* namespace
+# plus one rootless principal whose quadlet and config dirs are file roots.
+version: 1
+
+file_roots:
+  - /etc/magus.d
+  - /var/lib/magus
+  - /var/home/svc/.config/containers/systemd
+  - /var/home/svc/.config/rl
+
+unit_patterns:
+  - "magus-*"
+
+manage_users:
+  - svc
+
+deny:
+  paths:
+    - /etc/shadow
+  units:
+    - "sshd.*"
+    - "systemd-*"

@@ -304,6 +304,30 @@ func TestNotifyFromQuadletAndDropIn(t *testing.T) {
 	}
 }
 
+// An X-Magus-Consumes= declaration binds a file the unit reads by a route
+// EnvironmentFile= inference can't see; the edge names the declaring key.
+func TestNotifyFromConsumesDeclaration(t *testing.T) {
+	in := &ir.IR{
+		Files: []ir.File{{Path: "/etc/app/settings.yml"}},
+		Quadlets: []ir.Quadlet{{
+			Path: "/etc/containers/systemd/app.container", Name: "app.container",
+			Contents: []byte("[Unit]\nX-Magus-Consumes=/etc/app/settings.yml\n[Container]\nImage=x\n"),
+		}},
+	}
+	plan := &diff.Plan{Actions: []diff.ResourceAction{
+		fileAct("/etc/app/settings.yml", diff.ActionUpdate),
+		quadletAct("app.container", diff.ActionSkip),
+	}}
+	g := Derive(plan, in)
+
+	if !hasEdge(g, "/etc/app/settings.yml", "app.service", graph.Notify) {
+		t.Fatalf("missing X-Magus-Consumes= notify edge\nedges=%+v", g.Edges())
+	}
+	if r := edgeReason(g, "/etc/app/settings.yml", "app.service"); r != "X-Magus-Consumes= reference" {
+		t.Errorf("notify reason = %q", r)
+	}
+}
+
 func TestReversedDeleteEdge(t *testing.T) {
 	// A unit removed from the IR: body + drop-in are swept as deletes. On delete
 	// the drop-in is removed before the body (reverse of create order).

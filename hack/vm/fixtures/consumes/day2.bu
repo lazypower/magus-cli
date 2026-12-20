@@ -1,0 +1,130 @@
+# day 2 — change only the consumed files (units untouched) and add a
+# rootless principal with a quadlet that declares its config file.
+variant: fcos
+version: 1.6.0
+storage:
+  files:
+    - path: /etc/magus.d/app.conf
+      mode: 0644
+      contents:
+        inline: |
+          v2
+    - path: /etc/magus.d/app.env
+      mode: 0644
+      contents:
+        inline: |
+          MODE=2
+    - path: /var/home/svc/.config/containers/systemd/magus-rl.container
+      mode: 0644
+      user:
+        name: svc
+      group:
+        name: svc
+      contents:
+        inline: |
+          [Unit]
+          Description=rootless consumer
+          X-Magus-Consumes=/var/home/svc/.config/rl/rl.conf
+
+          [Container]
+          Image=docker.io/library/busybox:1.37
+          Network=none
+          Exec=sleep infinity
+
+          [Install]
+          WantedBy=default.target
+    - path: /var/home/svc/.config/rl/rl.conf
+      mode: 0644
+      user:
+        name: svc
+      group:
+        name: svc
+      contents:
+        inline: |
+          r1
+systemd:
+  units:
+    # Holds network-online.target active. Rootless quadlets queue behind
+    # podman-user-wait-network-online.service, which polls that system target
+    # and never finishes when nothing keeps it up (podman #24796), leaving the
+    # user manager in "starting".
+    - name: magus-network-online.service
+      enabled: true
+      contents: |
+        [Unit]
+        Description=hold network-online.target for rootless quadlets
+        Wants=network-online.target
+        After=network-online.target
+
+        [Service]
+        Type=oneshot
+        RemainAfterExit=yes
+        ExecStart=/usr/bin/true
+
+        [Install]
+        WantedBy=multi-user.target
+    # Consumes app.conf by declaration and app.env by EnvironmentFile=; day 2
+    # changes both, which must restart it exactly once.
+    - name: magus-consumer.service
+      enabled: true
+      contents: |
+        [Unit]
+        Description=declared consumer
+        X-Magus-Consumes=/etc/magus.d/app.conf
+
+        [Service]
+        Type=simple
+        EnvironmentFile=/etc/magus.d/app.env
+        ExecStart=/usr/bin/bash -c 'echo "consumer: $$(cat /etc/magus.d/app.conf) mode=$${MODE}"; exec sleep infinity'
+
+        [Install]
+        WantedBy=multi-user.target
+    # Consumes app.conf by declaration only, so only X-Magus-Consumes can
+    # restart it.
+    - name: magus-declared.service
+      enabled: true
+      contents: |
+        [Unit]
+        Description=declaration-only consumer
+        X-Magus-Consumes=/etc/magus.d/app.conf
+
+        [Service]
+        Type=simple
+        ExecStart=/usr/bin/sleep infinity
+
+        [Install]
+        WantedBy=multi-user.target
+    # Consumes nothing; must never restart.
+    - name: magus-bystander.service
+      enabled: true
+      contents: |
+        [Unit]
+        Description=bystander
+
+        [Service]
+        Type=simple
+        ExecStart=/usr/bin/sleep infinity
+
+        [Install]
+        WantedBy=multi-user.target
+    # Consumes app.conf but is never started; must stay stopped.
+    - name: magus-stopped.service
+      enabled: false
+      contents: |
+        [Unit]
+        Description=stopped consumer
+        X-Magus-Consumes=/etc/magus.d/app.conf
+
+        [Service]
+        Type=simple
+        ExecStart=/usr/bin/sleep infinity
+passwd:
+  groups:
+    - name: svc
+      gid: 1500
+  users:
+    - name: svc
+      uid: 1500
+      primary_group: svc
+      home_dir: /var/home/svc
+      shell: /usr/sbin/nologin

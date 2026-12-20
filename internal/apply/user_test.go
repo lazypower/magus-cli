@@ -136,6 +136,73 @@ func TestReconcileUserWorkloadsRestartsOnChange(t *testing.T) {
 	}
 }
 
+// argusConsumingIR is argusIR with argusd consuming a managed settings file.
+func argusConsumingIR(key string) *ir.IR {
+	in := argusIR()
+	in.Files = []ir.File{{Path: "/var/home/argus/.config/argus/settings.yml"}}
+	in.Quadlets[0].Contents = []byte("[Unit]\n" + key + "=/var/home/argus/.config/argus/settings.yml\n[Container]\nImage=x\n")
+	return in
+}
+
+// A file a running rootless service consumes changed while its quadlet did not:
+// the service restarts, and only that one.
+func TestReconcileUserWorkloadsRestartsOnConsumedChange(t *testing.T) {
+	for _, key := range []string{ir.ConsumesKey, "EnvironmentFile"} {
+		t.Run(key, func(t *testing.T) {
+			in := argusConsumingIR(key)
+			fu := systemd.NewFakeUser()
+			fu.SetActiveState("argusd.service", "active")
+			fu.SetActiveState("argus-egress-network.service", "active")
+			mutated := map[string]bool{"/var/home/argus/.config/argus/settings.yml": true}
+
+			outs := ReconcileUserWorkloads(UserWorkloads{IR: in, Changed: mutated, Mutated: mutated, NewUser: func(string, int) systemd.UserManager { return fu }})
+
+			if !slices.Contains(fu.Calls(), "Restart(argusd.service)") {
+				t.Errorf("consumer not restarted; calls=%v", fu.Calls())
+			}
+			if slices.Contains(fu.Calls(), "Restart(argus-egress-network.service)") {
+				t.Errorf("non-consumer restarted; calls=%v", fu.Calls())
+			}
+			if slices.Contains(fu.Calls(), "DaemonReload") {
+				t.Errorf("a consumed-file change must not reload the generator; calls=%v", fu.Calls())
+			}
+			var reason string
+			for _, o := range outs {
+				if o.Path == "argusd.service" {
+					reason = o.Reason
+				}
+			}
+			if !strings.Contains(reason, "consumes /var/home/argus/.config/argus/settings.yml") {
+				t.Errorf("outcome should name the consumed file, got %q", reason)
+			}
+		})
+	}
+}
+
+// Soft edge and adopt rule: a mutated path the IR does not declare restarts
+// nothing, and an unmutated (e.g. adopted) consumed file restarts nothing.
+func TestReconcileUserWorkloadsConsumedChangeBounds(t *testing.T) {
+	in := argusConsumingIR("EnvironmentFile")
+	in.Files = nil // the env file is no longer declared
+	fu := systemd.NewFakeUser()
+	fu.SetActiveState("argusd.service", "active")
+	fu.SetActiveState("argus-egress-network.service", "active")
+	mutated := map[string]bool{"/var/home/argus/.config/argus/settings.yml": true}
+	ReconcileUserWorkloads(UserWorkloads{IR: in, Changed: map[string]bool{}, Mutated: mutated, NewUser: func(string, int) systemd.UserManager { return fu }})
+	if slices.Contains(fu.Calls(), "Restart(argusd.service)") {
+		t.Errorf("undeclared file restarted its reader; calls=%v", fu.Calls())
+	}
+
+	in = argusConsumingIR(ir.ConsumesKey)
+	fu = systemd.NewFakeUser()
+	fu.SetActiveState("argusd.service", "active")
+	fu.SetActiveState("argus-egress-network.service", "active")
+	ReconcileUserWorkloads(UserWorkloads{IR: in, Changed: map[string]bool{}, Mutated: map[string]bool{}, NewUser: func(string, int) systemd.UserManager { return fu }})
+	if slices.Contains(fu.Calls(), "Restart(argusd.service)") {
+		t.Errorf("unchanged consumed file restarted its reader; calls=%v", fu.Calls())
+	}
+}
+
 // No factory or no user workloads → nothing to do (the common all-system case).
 func TestReconcileUserWorkloadsNoop(t *testing.T) {
 	if outs := ReconcileUserWorkloads(UserWorkloads{IR: argusIR()}); outs != nil {

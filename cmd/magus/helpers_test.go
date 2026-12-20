@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -277,6 +278,23 @@ func TestAppliedAndRefusedPaths(t *testing.T) {
 	refused := refusedPaths(result)
 	if !refused["/b"] || !refused["/c"] || refused["/a"] || refused["/d"] {
 		t.Errorf("refusedPaths = %v, want /b and /c", refused)
+	}
+}
+
+// mutatedPaths counts only applied content changes: an adopt takes ownership of
+// bytes already on disk, so it must not restart a consumer.
+func TestMutatedPaths(t *testing.T) {
+	result := &apply.Result{Outcomes: []apply.Outcome{
+		{Path: "/create", Action: diff.ActionCreate, Status: apply.StatusApplied},
+		{Path: "/update", Action: diff.ActionUpdate, Status: apply.StatusApplied},
+		{Path: "/delete", Action: diff.ActionDelete, Status: apply.StatusApplied},
+		{Path: "/adopt", Action: diff.ActionAdopt, Status: apply.StatusApplied},
+		{Path: "/failed", Action: diff.ActionUpdate, Status: apply.StatusErrored},
+	}}
+	got := mutatedPaths(result)
+	want := map[string]bool{"/create": true, "/update": true, "/delete": true}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("mutatedPaths = %v, want %v", got, want)
 	}
 }
 
